@@ -96,6 +96,8 @@ jobs:
         with:
           name: tools
           path: tools
+      - name: Install ramdisk compression tools
+        run: sudo apt-get update && sudo apt-get install -y lz4
       - name: Make the tools runnable
         run: chmod +x tools/skyward tools/skyward-pack
       - name: Read the stock build the recovery is made on
