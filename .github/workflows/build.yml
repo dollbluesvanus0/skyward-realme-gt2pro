@@ -127,8 +127,12 @@ jobs:
           version="${GITHUB_SHA::7}"
           name="skyward-$version-$DEVICE-$STOCK"
           mkdir out
+          font="resources/fonts/MiSansVF.ttf"
+          if [ "$DEVICE" = "rmx3301" ]; then
+            font="resources/fonts/KirkMono-Regular.ttf"
+          fi
           tools/skyward-pack recovery --stock stock/recovery.img --binary tools/skyward --system-init tools/system-init \
-            --config "devices/$DEVICE.toml" --font resources/fonts/MiSansVF.ttf --mono resources/fonts/KirkMono-Regular.ttf \
+            --config "devices/$DEVICE.toml" --font "$font" --mono resources/fonts/KirkMono-Regular.ttf \
             --mono-license resources/fonts/KirkMono-OFL.txt --out "out/$name.img"
           echo "name=$name" >> "$GITHUB_OUTPUT"
       # The image is the whole partition, flashed as it is, and most of it
