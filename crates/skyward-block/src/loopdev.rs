@@ -75,14 +75,21 @@ mod android {
     }
 
     /// Where the kernel put the loop device it just handed out: Android
-    /// keeps its block devices in their own directory.
+    /// keeps its block devices in their own directory, and ueventd may take
+    /// a moment to create the node after `LOOP_CTL_GET_FREE` allocates it.
     fn free_device(number: u32) -> Result<PathBuf> {
-        for dir in ["/dev/block", "/dev"] {
-            let path = Path::new(dir).join(format!("loop{number}"));
-            if path.exists() {
-                return Ok(path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            for dir in ["/dev/block", "/dev"] {
+                let path = Path::new(dir).join(format!("loop{number}"));
+                if path.exists() {
+                    return Ok(path);
+                }
             }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("the kernel handed out loop device {number}, which is in neither /dev/block nor /dev");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        anyhow::bail!("the kernel handed out loop device {number}, which is in neither /dev/block nor /dev")
     }
 }
