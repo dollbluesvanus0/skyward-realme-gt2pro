@@ -1,50 +1,28 @@
 name: Build
 
-# Every push is linted and tested, and the recovery is built for every
-# device in devices/, each image zipped. A tag starting with v publishes
-# those zips as a release, each shown as the phone it is for. Run by hand,
-# it can build for one device alone.
+# Build the experimental GT 2 Pro image from a verified stock recovery.
+# Other upstream device configurations can be selected in a manual run.
 on:
   push:
-    branches: ["**"]
-    tags: ["v*"]
+    branches: ["main"]
   workflow_dispatch:
     inputs:
       device:
-        description: The codename of the one device to build for; every device when empty
+        description: Device configuration to build (rmx3301 is the experimental GT 2 Pro port)
         required: false
-        default: ""
+        default: "rmx3301"
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # A release goes by its tag to whoever downloads it, and a build by the
-  # version built into it, which is what it holds against the newest
-  # release's tag when it looks for an update: a tag naming another
-  # version than the one built would have every phone find an update in
-  # the very build it runs. Such a tag publishes nothing.
-  tag:
-    name: Check that the tag names the version built
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Hold the tag against the workspace's version
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::the tag is $GITHUB_REF_NAME, and the workspace builds version $version"
-            exit 1
-          fi
-
   check:
     name: Lint and test
     runs-on: ubuntu-24.04
@@ -101,7 +79,7 @@ jobs:
             test -f "devices/$DEVICE.toml"
             echo "devices=$(jq -nc --arg device "$DEVICE" '[$device]')" >> "$GITHUB_OUTPUT"
           else
-            echo "devices=$(basename -s .toml devices/*.toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+            echo 'devices=["rmx3301"]' >> "$GITHUB_OUTPUT"
           fi
 
   recovery:
@@ -144,7 +122,7 @@ jobs:
           DEVICE: ${{ matrix.device }}
           STOCK: ${{ steps.stock.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then version="$GITHUB_REF_NAME"; else version="${GITHUB_SHA::7}"; fi
+          version="${GITHUB_SHA::7}"
           name="skyward-$version-$DEVICE-$STOCK"
           mkdir out
           tools/skyward-pack recovery --stock stock/recovery.img --binary tools/skyward --system-init tools/system-init \
@@ -165,41 +143,3 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 7
-
-  release:
-    name: Publish the release
-    if: github.ref_type == 'tag'
-    needs: [tag, check, recovery]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      # The devices' configurations say which phone each zip is for.
-      - uses: actions/checkout@v7
-      # Each artifact is a zip, which the download keeps whole under its
-      # name, as it is handed out.
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: skyward-*
-          path: images
-          merge-multiple: true
-          skip-decompress: true
-      - name: Sum the zips
-        working-directory: images
-        run: sha256sum -- *.zip > SHA256SUMS
-      # Each zip shows on the release as the phone it is for, its model and
-      # then its codename, which is how people look for theirs; a device
-      # whose zip is missing stops the release.
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          zips=()
-          for config in devices/*.toml; do
-            device=$(basename "$config" .toml)
-            model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
-            zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
-            zips+=("$zip#$model ($device)")
-          done
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes "${zips[@]}" images/SHA256SUMS

@@ -580,9 +580,11 @@ impl DeviceConfig {
             }
         }
         if let Some(stock) = &cfg.stock {
+            // Oplus uses opaque OTA filenames. The recovery SHA-256 binds
+            // the configuration to the exact stock image during extraction.
             let name = stock.package.rsplit('/').next().unwrap_or_default();
             ensure!(
-                stock.package.starts_with("https://") && name.ends_with(".zip") && name.contains(&stock.version) && !stock.version.is_empty(),
+                stock.package.starts_with("https://") && name.ends_with(".zip") && !stock.version.is_empty(),
                 "[stock] package: {} is not an HTTPS address of the full package of {}",
                 stock.package,
                 stock.version
@@ -836,8 +838,13 @@ mod tests {
         assert!(DeviceConfig::parse(&format!("{ok}recovery = \"{}\"\n", &hash[1..])).is_err(), "too short");
         let plain = ok.replace("https://", "http://");
         assert!(DeviceConfig::parse(&format!("{plain}recovery = \"{hash}\"\n")).is_err(), "over plain HTTP");
-        let other = ok.replace("version = \"OS1.0.1.0", "version = \"OS1.0.2.0");
-        assert!(DeviceConfig::parse(&format!("{other}recovery = \"{hash}\"\n")).is_err(), "the package of another build");
+        let opaque = ok.replace(
+            "https://d.example/OS1.0.1.0.XXXCNXM/x-ota_full-OS1.0.1.0.XXXCNXM-user-16.0-0123456789.zip",
+            "https://d.example/component-ota/26/03/02/0a22d5070bab4cff91e1d4e07d3c2ef0.zip",
+        );
+        assert!(DeviceConfig::parse(&format!("{opaque}recovery = \"{hash}\"\n")).is_ok(), "Oplus OTA filenames are opaque");
+        let empty = ok.replace("OS1.0.1.0.XXXCNXM", "");
+        assert!(DeviceConfig::parse(&format!("{empty}recovery = \"{hash}\"\n")).is_err());
         assert_eq!(DeviceConfig::parse("[device]\ncodename = \"x\"\n").unwrap().stock, None);
     }
 
