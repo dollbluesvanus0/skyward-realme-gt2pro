@@ -44,8 +44,17 @@ fn methods_of(sdk: u32) -> Methods {
 /// The recovery's own version, which its property files give.
 const SDK: &str = "ro.build.version.sdk";
 
+/// Where Skyward records the installed system's SDK version when it switches
+/// the service directory to the installed system's own `servicemanager`.
+pub const DIRECTORY_SDK: &str = "/skyward/run/servicemanager.sdk";
+
 fn methods() -> Result<Methods> {
-    let sdk = skyward_sys::prop(SDK).with_context(|| format!("the recovery says no {SDK}"))?;
+    let sdk = std::fs::read_to_string(DIRECTORY_SDK)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| skyward_sys::prop(SDK))
+        .with_context(|| format!("the recovery says no {SDK}"))?;
     Ok(methods_of(sdk.parse().with_context(|| format!("{SDK} is {sdk:?}"))?))
 }
 

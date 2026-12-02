@@ -34,6 +34,9 @@ const PHONE_DESCRIPTION: &str = "phone.xml";
 /// The name init knows the service directory by, and the program it runs.
 const DIRECTORY_SERVICE: &str = "servicemanager";
 const DIRECTORY_PROGRAM: &str = "/system/bin/servicemanager";
+const INSTALLED_DIRECTORY_PROGRAM: &str = "/mnt/system/system/bin/servicemanager";
+const INSTALLED_BUILD_PROP: &str = "/mnt/system/system/build.prop";
+const INSTALLED_DIRECTORY_LIBS: &str = "/mnt/system/system/lib64/bootstrap:/mnt/system/system/lib64:/mnt/system_ext/lib64";
 
 /// Where init says which process each of its services runs as, one
 /// property per service, the service's name following this.
@@ -75,20 +78,11 @@ const DIRECTORY_OFF: &str = "hwservicemanager.disabled";
 /// as the framework's description of what it offers.
 const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
 
-/// What the directory for the phone's hardware services of the older kind
-/// needs before it will run inside a recovery. The program is the installed
-/// system's own: it is built to run before any partition is mounted, so it
-/// asks for a loader under a name a recovery does not carry; it decides what
-/// may register from labels a recovery does not carry either; and it reads
-/// the driver under a name that a recovery, which has the driver's own
-/// filesystem, does not have.
-///
-/// `wanted` names the hardware services that will be asked for.
-pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
-    // A loader and the lowest libraries are built together and agree
-    // between them on how a program's own storage is laid out, so the
-    // installed system's programs are loaded by the installed system's
-    // loader rather than by the older one a recovery carries.
+/// A loader and the lowest libraries are built together and agree between them
+/// on how a program's own storage is laid out, so the installed system's
+/// programs are loaded by the installed system's loader rather than by the
+/// older one a recovery carries.
+fn ensure_early_loader() -> Result<()> {
     let loader = Path::new(EARLY_LOADER);
     let from = bundle(RUNTIME_BUNDLE)?
         .map(|at| at.join(BUNDLE_LOADER))
@@ -105,6 +99,20 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
         fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
     }
     std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
+    Ok(())
+}
+
+/// What the directory for the phone's hardware services of the older kind
+/// needs before it will run inside a recovery. The program is the installed
+/// system's own: it is built to run before any partition is mounted, so it
+/// asks for a loader under a name a recovery does not carry; it decides what
+/// may register from labels a recovery does not carry either; and it reads
+/// the driver under a name that a recovery, which has the driver's own
+/// filesystem, does not have.
+///
+/// `wanted` names the hardware services that will be asked for.
+pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
+    ensure_early_loader()?;
     let driver = Path::new(HARDWARE_DRIVER);
     if !driver.exists() {
         std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
@@ -132,6 +140,11 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // description, and a run of it before this was written may have left
     // that behind.
     skyward_sys::set_prop(DIRECTORY_OFF, "false")?;
+    if skyward_sys::prop("init.svc.hwservicemanager").as_deref() == Some("running") {
+        skyward_sys::set_prop("ctl.stop", "hwservicemanager").context("have init stop the recovery hardware service directory")?;
+        let _ = skyward_sys::wait_prop("init.svc.hwservicemanager", "stopped", STOP_TIMEOUT);
+        skyward_sys::set_prop("hwservicemanager.ready", "false").context("clear hwservicemanager.ready")?;
+    }
     Ok(())
 }
 
@@ -228,6 +241,9 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     fs::write(&to, skyward_programs::description::offering(&untold)?).with_context(|| format!("write {}", to.display()))?;
     fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o644)).with_context(|| format!("let every user read {}", to.display()))?;
     let rewritten = say_framework(into)?;
+    if !Path::new("/system/lib64/libbinder_ndk.so").exists() && Path::new(INSTALLED_DIRECTORY_PROGRAM).is_file() {
+        return use_installed_directory(wanted, rewritten);
+    }
     // The directory reads the descriptions once and keeps to them, so one
     // that read them before these were written has to start again to see
     // these. One an earlier run of the recovery service had start again
@@ -329,6 +345,91 @@ fn say_framework(dir: &Path) -> Result<usize> {
         }
     }
     Ok(rewritten)
+}
+
+fn installed_sdk() -> Result<u32> {
+    let text = fs::read_to_string(INSTALLED_BUILD_PROP).with_context(|| format!("read {INSTALLED_BUILD_PROP}"))?;
+    for prefix in ["ro.build.version.sdk=", "ro.system.build.version.sdk="] {
+        if let Some(val) = text.lines().find_map(|l| l.trim().strip_prefix(prefix))
+            && let Ok(sdk) = val.trim().parse::<u32>()
+        {
+            return Ok(sdk);
+        }
+    }
+    anyhow::bail!("{INSTALLED_BUILD_PROP} gives no SDK version")
+}
+
+/// Switch `/dev/binder` to the installed system's own `servicemanager` when the
+/// recovery lacks `libbinder_ndk.so` and vendor services therefore load the
+/// installed system's `libbinder_ndk.so` / `libbinder.so`.
+fn use_installed_directory(wanted: &[String], rewritten: usize) -> Result<()> {
+    ensure_early_loader()?;
+    let sdk = installed_sdk()?;
+    fs::create_dir_all(skyward_sys::RUN).with_context(|| format!("make {}", skyward_sys::RUN))?;
+    fs::write(skyward_binder::service::DIRECTORY_SDK, format!("{sdk}\n"))
+        .with_context(|| format!("write {}", skyward_binder::service::DIRECTORY_SDK))?;
+
+    let was = crate::services::running(INSTALLED_DIRECTORY_PROGRAM);
+    if was.is_some() && rewritten == 0 {
+        let binder = skyward_binder::driver::Binder::open()?;
+        let mut all_declared = true;
+        for name in wanted {
+            if !skyward_binder::service::declared(&binder, name)
+                .with_context(|| format!("ask the service directory whether it knows {name} described"))?
+            {
+                all_declared = false;
+                break;
+            }
+        }
+        if all_declared {
+            return Ok(());
+        }
+    }
+
+    if skyward_sys::prop(&format!("init.svc.{DIRECTORY_SERVICE}")).as_deref() == Some("running") {
+        skyward_sys::set_prop("ctl.stop", DIRECTORY_SERVICE).context("have init stop the recovery service directory")?;
+        let _ = skyward_sys::wait_prop(&format!("init.svc.{DIRECTORY_SERVICE}"), "stopped", STOP_TIMEOUT);
+    }
+
+    if let Some(pid) = was {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let stop_until = Instant::now() + Duration::from_secs(2);
+        let kill_at = Instant::now() + Duration::from_secs(1);
+        let mut killed = false;
+        while crate::services::running(INSTALLED_DIRECTORY_PROGRAM) == Some(pid) {
+            if !killed && Instant::now() >= kill_at {
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                killed = true;
+            }
+            if Instant::now() >= stop_until {
+                anyhow::bail!("the installed service directory (pid {pid}) did not stop");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let _child = std::process::Command::new(INSTALLED_DIRECTORY_PROGRAM)
+        .env("LD_LIBRARY_PATH", INSTALLED_DIRECTORY_LIBS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("start the installed service directory")?;
+
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = crate::services::running(INSTALLED_DIRECTORY_PROGRAM);
+        if now.is_some() && now != was && crate::services::reachable() {
+            break;
+        }
+        if Instant::now() >= until {
+            anyhow::bail!("the installed service directory did not come up");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    skyward_sys::kmsg(&format!("the installed service directory is up (SDK {sdk})"))?;
+    Ok(())
 }
 
 /// Wait until the service directory is a new process and takes calls

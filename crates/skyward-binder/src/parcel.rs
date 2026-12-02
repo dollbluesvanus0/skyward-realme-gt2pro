@@ -9,6 +9,9 @@ const HEADER_SYSTEM: i32 = i32::from_be_bytes(*b"SYST");
 const RECO_SDK: u32 = 33;
 
 fn header() -> i32 {
+    if std::path::Path::new(crate::service::DIRECTORY_SDK).exists() {
+        return HEADER_SYSTEM;
+    }
     static MARK: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *MARK.get_or_init(|| {
         let sdk: u32 = skyward_sys::prop("ro.build.version.sdk").and_then(|s| s.parse().ok()).unwrap_or(RECO_SDK);
