@@ -160,6 +160,15 @@ fn main() -> Result<()> {
                 let patched = sepolicy::allow_kernel_recovery_fd_use(&policy.data)?;
                 rd.replace("sepolicy", patched)?;
             }
+            // Oplus's phoenix_recovery starts a 300-second countdown to reboot
+            // unless stock recovery cancels it.
+            if let Some(init_rc) = rd.find("system/etc/init/hw/init.rc") {
+                let text = String::from_utf8_lossy(&init_rc.data);
+                if text.contains("start phoenix_recovery") {
+                    let patched = text.replace("start phoenix_recovery", "# start phoenix_recovery");
+                    rd.replace("system/etc/init/hw/init.rc", patched.into_bytes())?;
+                }
+            }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier
