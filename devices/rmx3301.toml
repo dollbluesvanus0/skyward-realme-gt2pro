@@ -21,3 +21,5 @@ recovery = "2cc1f37d4432311a7af04a418314bfeed09d0e2b3a67f6af54d468feffc603e0"
 
 [haptics]
 resonance = "/sys/class/qcom-haptics/t_lra_us"
+scale_samples = true
+strength = { lightest = 0.15, strongest = 1.0 }

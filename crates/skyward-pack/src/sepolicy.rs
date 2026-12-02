@@ -40,7 +40,7 @@ impl<'a> Reader<'a> {
         let end = self.pos.checked_add(len).context("unexpected end of sepolicy")?;
         let slice = self.bytes.get(self.pos..end).context("unexpected end of sepolicy")?;
         self.pos = end;
-        Ok(String::from_utf8(slice.to_vec()).context("non-UTF-8 symbol in sepolicy")?)
+        String::from_utf8(slice.to_vec()).context("non-UTF-8 symbol in sepolicy")
     }
 
     fn skip_ebitmap(&mut self) -> Result<()> {
