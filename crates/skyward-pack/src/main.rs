@@ -161,11 +161,17 @@ fn main() -> Result<()> {
                 rd.replace("sepolicy", patched)?;
             }
             // Oplus's phoenix_recovery starts a 300-second countdown to reboot
-            // unless stock recovery cancels it.
+            // unless stock recovery cancels it. It has no `disabled` flag so
+            // `class_start default` would start it even without `start`.
             if let Some(init_rc) = rd.find("system/etc/init/hw/init.rc") {
                 let text = String::from_utf8_lossy(&init_rc.data);
-                if text.contains("start phoenix_recovery") {
-                    let patched = text.replace("start phoenix_recovery", "# start phoenix_recovery");
+                let patched = text
+                    .replace("start phoenix_recovery", "# start phoenix_recovery")
+                    .replace(
+                        "service phoenix_recovery /system/bin/phoenix_recovery",
+                        "service phoenix_recovery /system/bin/phoenix_recovery\n    disabled",
+                    );
+                if patched != text {
                     rd.replace("system/etc/init/hw/init.rc", patched.into_bytes())?;
                 }
             }
