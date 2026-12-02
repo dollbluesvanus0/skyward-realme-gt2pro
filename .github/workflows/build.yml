@@ -97,7 +97,7 @@ jobs:
           name: tools
           path: tools
       - name: Install ramdisk compression tools
-        run: sudo apt-get update && sudo apt-get install -y lz4
+        run: sudo apt-get update && sudo apt-get install -y lz4 fonttools
       - name: Make the tools runnable
         run: chmod +x tools/skyward tools/skyward-pack
       - name: Read the stock build the recovery is made on
@@ -129,7 +129,14 @@ jobs:
           mkdir out
           font="resources/fonts/MiSansVF.ttf"
           if [ "$DEVICE" = "rmx3301" ]; then
-            font="resources/fonts/KirkMono-Regular.ttf"
+            cat crates/skyward-ui/locales/*.toml crates/skyward-ui/src/*.rs crates/skyward-ui/src/*/*.rs devices/*.toml > /tmp/glyphs.txt
+            pyftsubset resources/fonts/MiSansVF.ttf \
+              --text-file=/tmp/glyphs.txt \
+              --unicodes=U+0020-024F,U+0370-04FF,U+2000-27BF,U+3000-303F,U+FF00-FFEF \
+              --layout-features='*' \
+              --output-file=/tmp/MiSansVF-subset.ttf
+            ls -lh /tmp/MiSansVF-subset.ttf
+            font="/tmp/MiSansVF-subset.ttf"
           fi
           tools/skyward-pack recovery --stock stock/recovery.img --binary tools/skyward --system-init tools/system-init \
             --config "devices/$DEVICE.toml" --font "$font" --mono resources/fonts/KirkMono-Regular.ttf \
