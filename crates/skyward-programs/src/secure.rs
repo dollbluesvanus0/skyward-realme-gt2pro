@@ -117,7 +117,10 @@ pub(crate) fn libraries_of(path: &str, bundle: Option<&Path>) -> Vec<String> {
     };
     let bundle = bundle.map(|dir| dir.to_string_lossy().into_owned());
     #[cfg(target_os = "android")]
-    if !shared.is_empty() && !Path::new("/system/lib64/libbinder_ndk.so").exists() {
+    if !shared.is_empty()
+        && !Path::new("/system/lib64/libbinder_ndk.so").exists()
+        && std::fs::read(path).is_ok_and(|b| b.windows(16).any(|w| w == b"libbinder_ndk.so"))
+    {
         return own
             .iter()
             .filter(|l| **l != "/system/lib64")
