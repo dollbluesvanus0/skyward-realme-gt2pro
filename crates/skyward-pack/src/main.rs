@@ -163,6 +163,10 @@ fn main() -> Result<()> {
             // Oplus's phoenix_recovery starts a 300-second countdown to reboot
             // unless stock recovery cancels it. It has no `disabled` flag so
             // `class_start default` would start it even without `start`.
+            // Stock hwservicemanager also runs as root (uid 0) on class default
+            // and pins /dev/binderfs/hwbinder's context manager UID to 0, causing
+            // BINDER_SET_CONTEXT_MGR bad uid 1000 != 0 when Skyward starts
+            // /mnt/system_ext/bin/hwservicemanager as system.
             if let Some(init_rc) = rd.find("system/etc/init/hw/init.rc") {
                 let text = String::from_utf8_lossy(&init_rc.data);
                 let patched = text
@@ -170,6 +174,10 @@ fn main() -> Result<()> {
                     .replace(
                         "service phoenix_recovery /system/bin/phoenix_recovery",
                         "service phoenix_recovery /system/bin/phoenix_recovery\n    disabled",
+                    )
+                    .replace(
+                        "service hwservicemanager /system/bin/hwservicemanager",
+                        "service hwservicemanager /system/bin/hwservicemanager\n    disabled",
                     );
                 if patched != text {
                     rd.replace("system/etc/init/hw/init.rc", patched.into_bytes())?;
