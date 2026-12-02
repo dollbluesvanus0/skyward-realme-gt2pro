@@ -1872,7 +1872,7 @@ impl<'a> Pages<'a> {
             && !joining
             && !running
             && self.asked.is_none()
-            && usb_link()? != UsbLink::Connected)
+            && usb_link()? == UsbLink::Unplugged)
     }
 
     /// The request in misc is done with: a restart from here on starts the
