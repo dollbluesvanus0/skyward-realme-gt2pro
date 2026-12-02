@@ -152,12 +152,17 @@ fn takes_periodic(dev: &RawDevice) -> bool {
 }
 
 /// The motor's resonant frequency in hertz, from the file the driver says
-/// it in, in tenths of a hertz.
+/// it in: either in tenths of a hertz (e.g. `lra_frequency_hz`), or as the
+/// oscillation period in microseconds when the file is `t_lra_us`.
 fn resonance(file: &str) -> Result<f32> {
     let text = fs::read_to_string(file).with_context(|| format!("read {file}"))?;
-    let tenths: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
-    ensure!(tenths > 0, "{file} says the motor swings at 0 Hz");
-    Ok(tenths as f32 / 10.0)
+    let value: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
+    ensure!(value > 0, "{file} says the motor swings at 0 Hz");
+    if file.ends_with("t_lra_us") {
+        Ok(1_000_000.0 / value as f32)
+    } else {
+        Ok(value as f32 / 10.0)
+    }
 }
 
 /// A click as the driver loaded it: the slot the kernel keeps it in, and

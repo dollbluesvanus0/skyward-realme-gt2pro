@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 mod avb;
 mod described;
+mod sepolicy;
 
 use skyward_bootimg::{BootImage, Ramdisk};
 
@@ -155,6 +156,10 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            if let Some(policy) = rd.find("sepolicy") {
+                let patched = sepolicy::allow_kernel_recovery_fd_use(&policy.data)?;
+                rd.replace("sepolicy", patched)?;
+            }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier
