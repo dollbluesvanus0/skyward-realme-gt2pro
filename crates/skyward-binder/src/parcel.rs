@@ -2,8 +2,19 @@ use anyhow::{bail, Context, Result};
 
 /// The mark libbinder writes into every call header. Both ends have to agree
 /// on it: it tells apart the copies of libbinder a phone carries, and the one
-/// the recovery's own programs are built from is the recovery copy.
+/// the recovery's own programs are built from is the recovery copy (`RECO`
+/// from Android 13 / SDK 33 onward, `SYST` in Android 12 / SDK 32).
 const HEADER: i32 = i32::from_be_bytes(*b"RECO");
+const HEADER_SYSTEM: i32 = i32::from_be_bytes(*b"SYST");
+const RECO_SDK: u32 = 33;
+
+fn header() -> i32 {
+    static MARK: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *MARK.get_or_init(|| {
+        let sdk: u32 = skyward_sys::prop("ro.build.version.sdk").and_then(|s| s.parse().ok()).unwrap_or(RECO_SDK);
+        if sdk >= RECO_SDK { HEADER } else { HEADER_SYSTEM }
+    })
+}
 
 /// Strict mode gathers violations rather than acting on them; a caller with
 /// no policy of its own still sets that bit.
@@ -76,7 +87,7 @@ impl Parcel {
         let mut p = Parcel::default();
         p.i32(STRICT_MODE_PENALTY_GATHER);
         p.i32(UNSET_WORK_SOURCE);
-        p.i32(HEADER);
+        p.i32(header());
         p.string(interface);
         p
     }
