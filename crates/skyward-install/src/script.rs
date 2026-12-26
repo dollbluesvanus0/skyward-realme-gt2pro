@@ -100,6 +100,60 @@ impl Bar {
     }
 }
 
+/// Wrap AnyKernel3's builtin `echo ... > /proc/self/attr/current` writes in
+/// a subshell using `/system/bin/echo` so recoveries whose sepolicy lacks `su`
+/// (where Android's `mksh` and `busybox ash` abort the whole script with exit
+/// code 1 on a failed builtin write to `/proc/self/attr/current`) continue
+/// running. Returns `None` when no change is needed.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn adapt_anykernel(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text.contains("AnyKernel3") && !text.contains("ak3-core.sh") {
+        return None;
+    }
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len() + 64);
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = chunk.strip_suffix('\n').map_or((chunk, ""), |l| (l, "\n"));
+        let (line, cr) = line.strip_suffix('\r').map_or((line, ""), |l| (l, "\r"));
+        let trimmed = line.trim_start();
+        let indent = &line[..line.len() - trimmed.len()];
+        if let Some(wrapped) = wrap_attr_current_write(trimmed) {
+            out.push_str(indent);
+            out.push_str(&wrapped);
+            out.push_str(cr);
+            out.push_str(nl);
+            changed = true;
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    changed.then(|| out.into_bytes())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn wrap_attr_current_write(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with("echo ") {
+        return None;
+    }
+    let (code, comment) = match trimmed.find('#') {
+        Some(at) => (&trimmed[..at], &trimmed[at..]),
+        None => (trimmed, ""),
+    };
+    let code_trimmed = code.trim_end();
+    let after_code = &code[code_trimmed.len()..];
+    let (stmt, semi) = match code_trimmed.strip_suffix(';') {
+        Some(s) => (s.trim_end(), ";"),
+        None => (code_trimmed, ""),
+    };
+    let stmt_no_err = stmt.strip_suffix("2>/dev/null").map_or(stmt, str::trim_end);
+    if !stmt_no_err.ends_with("/proc/self/attr/current") || !stmt_no_err.contains('>') {
+        return None;
+    }
+    let rest = stmt_no_err.strip_prefix("echo ")?;
+    Some(format!("(/system/bin/echo {rest}) 2>/dev/null || true{semi}{after_code}{comment}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +220,25 @@ mod tests {
         assert_eq!(bar.share(at(0)), Some(0.3));
         bar.hear(&Request::Print("- Done".into()), at(5));
         assert_eq!(bar.share(at(5)), Some(0.3), "printing moves nothing");
+    }
+
+    #[test]
+    fn anykernel_attr_current_writes_are_guarded_and_idempotent() {
+        let ak = "\
+# AnyKernel3 Backend
+mount_apex() {
+  echo \"u:r:su:s0\" > /proc/self/attr/current 2>/dev/null; # work around LOS
+  echo \"$shcon\" > /proc/self/attr/current 2>/dev/null;
+  echo \"keep me\"
+}
+";
+        let adapted = String::from_utf8(adapt_anykernel(ak.as_bytes()).expect("should adapt")).unwrap();
+        assert!(adapted.contains("  (/system/bin/echo \"u:r:su:s0\" > /proc/self/attr/current) 2>/dev/null || true; # work around LOS\n"));
+        assert!(adapted.contains("  (/system/bin/echo \"$shcon\" > /proc/self/attr/current) 2>/dev/null || true;\n"));
+        assert!(adapted.contains("  echo \"keep me\"\n"));
+        assert!(adapt_anykernel(adapted.as_bytes()).is_none(), "must be idempotent");
+
+        let other = "#!/sbin/sh\necho \"u:r:su:s0\" > /proc/self/attr/current 2>/dev/null;\n";
+        assert!(adapt_anykernel(other.as_bytes()).is_none(), "must leave non-AnyKernel3 scripts alone");
     }
 }

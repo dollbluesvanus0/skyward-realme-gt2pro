@@ -1000,7 +1000,19 @@ fn extract_script() -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("take away the {BINARY} an earlier install left")),
     }
     let mut out = OpenOptions::new().write(true).create_new(true).open(BINARY).with_context(|| format!("make {BINARY}"))?;
-    io::copy(&mut script, &mut out).with_context(|| format!("write {BINARY}"))?;
+    if script.size() <= 4 << 20 {
+        let mut bytes = Vec::with_capacity(script.size() as usize);
+        script.read_to_end(&mut bytes).with_context(|| format!("read {}", package::UPDATE_BINARY))?;
+        match script::adapt_anykernel(&bytes) {
+            Some(adapted) => {
+                out.write_all(&adapted).with_context(|| format!("write {BINARY}"))?;
+                let _ = kmsg("install: guarded AnyKernel3 /proc/self/attr/current writes in a subshell");
+            }
+            None => out.write_all(&bytes).with_context(|| format!("write {BINARY}"))?,
+        }
+    } else {
+        io::copy(&mut script, &mut out).with_context(|| format!("write {BINARY}"))?;
+    }
     out.set_permissions(fs::Permissions::from_mode(0o755)).with_context(|| format!("make {BINARY} runnable"))
 }
 
