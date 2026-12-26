@@ -24,7 +24,11 @@ pub fn filesystem(device: &Path) -> Result<Option<String>> {
     if let Some(named) = named(&ran.said) {
         return Ok(Some(named));
     }
-    let erofs = tools::find(DUMP_EROFS)?.run(&[path])?;
+    let erofs = match tools::find(DUMP_EROFS) {
+        Ok(tool) => tool,
+        Err(tools::Missing::Absent(_) | tools::Missing::Unmounted(_)) => return Ok(None),
+    };
+    let erofs = erofs.run(&[path])?;
     Ok((erofs.status == 0).then(|| EROFS.to_string()))
 }
 

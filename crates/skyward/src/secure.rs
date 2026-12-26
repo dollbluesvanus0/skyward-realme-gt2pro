@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Where a phone keeps the bundles of shared libraries its own partitions
 /// were built against.
-const BUNDLE_DIRS: [&str; 4] = ["/mnt/system_ext/apex", "/mnt/system/system/apex", "/mnt/product/apex", "/vendor/apex"];
+const BUNDLE_DIRS: [&str; 5] = ["/mnt/system_ext/apex", "/mnt/system/system/apex", "/mnt/product/apex", "/vendor/apex", "/odm/apex"];
 
 /// The file inside a bundle that holds its filesystem. It is stored whole,
 /// so the bundle can be opened where it lies.
@@ -51,9 +51,22 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The loader a program built to run before anything is mounted asks for,
 /// and where the installed system keeps the one it was built for: in the
 /// bundle that carries the rest of its own runtime.
-const EARLY_LOADER: &str = "/system/bin/bootstrap/linker64";
+pub const EARLY_LOADER: &str = "/system/bin/bootstrap/linker64";
 const RUNTIME_BUNDLE: &str = "com.android.runtime";
 const BUNDLE_LOADER: &str = "bin/linker64";
+const BASE_LINKER_CONFIG: &str = "/system/etc/ld.config.txt";
+pub const LINKER_CONFIG: &str = "/linkerconfig/ld.config.txt";
+const INSTALLED_LLNDK: &str = "/mnt/system/system/etc/llndk.libraries.txt";
+const RUNTIME_LIBS: [&str; 4] = ["libc.so", "libm.so", "libdl.so", "libdl_android.so"];
+const CORE_LLNDK_LIBS: [&str; 7] = [
+    "libbinder_ndk.so",
+    "liblog.so",
+    "libvndksupport.so",
+    "libz.so",
+    "libsync.so",
+    "libnativewindow.so",
+    "libcgrouprc.so",
+];
 
 /// Which programs may register which hardware services, and where the
 /// directory for those services looks for that.
@@ -82,12 +95,12 @@ const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
 /// on how a program's own storage is laid out, so the installed system's
 /// programs are loaded by the installed system's loader rather than by the
 /// older one a recovery carries.
-fn ensure_early_loader() -> Result<()> {
+fn ensure_early_loader() -> Result<PathBuf> {
     let loader = Path::new(EARLY_LOADER);
-    let from = bundle(RUNTIME_BUNDLE)?
-        .map(|at| at.join(BUNDLE_LOADER))
-        .filter(|p| p.is_file())
+    let runtime = bundle(RUNTIME_BUNDLE)?
+        .filter(|at| at.join(BUNDLE_LOADER).is_file())
         .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE}, which holds the loader its own programs ask for"))?;
+    let from = runtime.join(BUNDLE_LOADER);
     let dir = loader.parent().expect("the loader is in a directory");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     // Made under the recovery's own umask the folder is root's alone, and
@@ -95,10 +108,130 @@ fn ensure_early_loader() -> Result<()> {
     // scripts name: as the system's own folder is, it is open to all.
     fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {} to every user", dir.display()))?;
-    if loader.exists() {
+    // Use symlink_metadata so a dangling symlink is also removed before linking.
+    if fs::symlink_metadata(loader).is_ok() {
         fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
     }
     std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
+    Ok(runtime)
+}
+
+fn llndk_libraries(bundle_libs: Option<&Path>) -> Vec<String> {
+    let mut libs: BTreeSet<String> = CORE_LLNDK_LIBS.iter().map(|s| s.to_string()).collect();
+    let mut sources = Vec::new();
+    if let Some(etc) = bundle_libs.and_then(Path::parent).map(|apex| apex.join("etc"))
+        && let Ok(entries) = fs::read_dir(etc)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("llndk.libraries.") && name.ends_with(".txt") && path.is_file() {
+                sources.push(path);
+            }
+        }
+    }
+    let system_llndk = Path::new(INSTALLED_LLNDK);
+    if system_llndk.is_file() {
+        sources.push(system_llndk.to_path_buf());
+    }
+    for path in sources {
+        let Ok(text) = fs::read_to_string(path) else { continue };
+        for line in text.lines() {
+            let name = line.split('#').next().unwrap_or_default().trim();
+            if name.starts_with("lib") && name.ends_with(".so") && !RUNTIME_LIBS.contains(&name) {
+                libs.insert(name.to_string());
+            }
+        }
+    }
+    libs.into_iter().collect()
+}
+
+fn build_vendor_linker_config(base: &str, bundle_libs: Option<&Path>, runtime: Option<&Path>, llndk_libs: &[String]) -> String {
+    let mut dirs = String::new();
+    let mut rest = String::new();
+    let mut saw_section = false;
+    for line in base.lines() {
+        if line.trim_start().starts_with('[') {
+            saw_section = true;
+        }
+        if saw_section {
+            rest.push_str(line);
+            rest.push('\n');
+        } else {
+            dirs.push_str(line);
+            dirs.push('\n');
+        }
+    }
+    dirs.push_str("dir.vendor = /vendor/bin\n");
+    dirs.push_str("dir.odm = /odm/bin\n");
+
+    let mut vendor_search = vec!["/vendor/lib64", "/vendor/lib64/hw", "/odm/lib64", "/odm/lib64/hw"];
+    let bundle_owned = bundle_libs.map(|p| p.to_string_lossy().into_owned());
+    if let Some(ref b) = bundle_owned {
+        vendor_search.push(b.as_str());
+    }
+    let mut runtime_search = Vec::new();
+    let runtime_bionic = runtime.map(|r| r.join("lib64/bionic").to_string_lossy().into_owned());
+    if let Some(ref r) = runtime_bionic {
+        runtime_search.push(r.as_str());
+    }
+    runtime_search.push("/mnt/system/system/lib64/bootstrap");
+    let runtime_joined = runtime_search.join(":");
+    let runtime_shared = RUNTIME_LIBS.join(":");
+    let llndk_shared = llndk_libs.join(":");
+
+    format!(
+        "{dirs}\n{rest}\n\
+         [vendor]\n\
+         additional.namespaces = system,runtime\n\n\
+         namespace.default.isolated = true\n\
+         namespace.default.visible = true\n\
+         namespace.default.search.paths = {}\n\
+         namespace.default.permitted.paths = /vendor:/odm:/apex:/data\n\
+         namespace.default.links = runtime,system\n\
+         namespace.default.link.runtime.shared_libs = {runtime_shared}\n\
+         namespace.default.link.system.shared_libs = {llndk_shared}\n\n\
+         namespace.system.isolated = true\n\
+         namespace.system.visible = true\n\
+         namespace.system.search.paths = /mnt/system/system/lib64:/mnt/system_ext/lib64:/mnt/system/system/lib64/bootstrap\n\
+         namespace.system.permitted.paths = /mnt/system/system/lib64:/mnt/system_ext/lib64:/mnt/system/system/lib64/bootstrap:/apex\n\
+         namespace.system.links = runtime\n\
+         namespace.system.link.runtime.shared_libs = {runtime_shared}\n\n\
+         namespace.runtime.isolated = true\n\
+         namespace.runtime.visible = true\n\
+         namespace.runtime.search.paths = {runtime_joined}\n\
+         namespace.runtime.permitted.paths = {runtime_joined}\n",
+        vendor_search.join(":")
+    )
+}
+
+/// Write an isolated `[vendor]` section to `/linkerconfig/ld.config.txt` so
+/// vendor/odm binaries executed via the installed `linker64` keep VNDK
+/// libraries separated from the installed system's `libbinder_ndk.so` stack.
+fn ensure_vendor_linker_config(bundle_libs: Option<&Path>, runtime: &Path) -> Result<()> {
+    let base = match fs::read_to_string(BASE_LINKER_CONFIG) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::from(
+            "dir.recovery = /system/bin\n\
+             [recovery]\n\
+             namespace.default.isolated = false\n\
+             namespace.default.search.paths = /system/${LIB}\n",
+        ),
+        Err(e) => return Err(e).with_context(|| format!("read {BASE_LINKER_CONFIG}")),
+    };
+    let llndk = llndk_libraries(bundle_libs);
+    let config = build_vendor_linker_config(&base, bundle_libs, Some(runtime), &llndk);
+    let path = Path::new(LINKER_CONFIG);
+    let dir = path.parent().expect("linker config is in a directory");
+    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    let mut part = path.as_os_str().to_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    fs::write(&part, config).with_context(|| format!("write {}", part.display()))?;
+    fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .with_context(|| format!("let every user read {}", part.display()))?;
+    fs::rename(&part, path).with_context(|| format!("put {} in place", path.display()))?;
     Ok(())
 }
 
@@ -112,7 +245,7 @@ fn ensure_early_loader() -> Result<()> {
 ///
 /// `wanted` names the hardware services that will be asked for.
 pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
-    ensure_early_loader()?;
+    let _ = ensure_early_loader()?;
     let driver = Path::new(HARDWARE_DRIVER);
     if !driver.exists() {
         std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
@@ -169,10 +302,17 @@ fn describe_hardware(wanted: &[String]) -> Result<String> {
 }
 
 /// Open the bundle of libraries the phone's own partitions were built
-/// against and give the directory they are in. A phone whose partitions
-/// need no bundle has none to open.
+/// against and give the directory they are in. Prefer the mounted vendor
+/// partition's `ro.vndk.version` over recovery's `prop.default`.
 pub fn libraries() -> Result<Option<PathBuf>> {
-    let Some(version) = skyward_sys::prop(VENDOR_INTERFACE) else { return Ok(None) };
+    let version = skyward_vab::current_slot()
+        .ok()
+        .flatten()
+        .and_then(|slot| skyward_info::installed_props(slot).ok())
+        .and_then(|props| props.get(VENDOR_INTERFACE).cloned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| skyward_sys::prop(VENDOR_INTERFACE));
+    let Some(version) = version else { return Ok(None) };
     Ok(bundle(&format!("com.android.vndk.v{version}"))?.map(|at| at.join(BUNDLE_LIBS)))
 }
 
@@ -183,6 +323,9 @@ fn bundle(name: &str) -> Result<Option<PathBuf>> {
     let at = Path::new(BUNDLE_MOUNT).join(name);
     if skyward_block::mount::is_mount_point(&at)? {
         return Ok(Some(at));
+    }
+    if let Some(dir) = BUNDLE_DIRS.iter().map(|d| Path::new(d).join(name)).find(|p| p.is_dir()) {
+        return Ok(Some(dir));
     }
     let Some(file) = BUNDLE_DIRS.iter().map(|d| Path::new(d).join(format!("{name}.apex"))).find(|p| p.is_file()) else {
         return Ok(None);
@@ -215,7 +358,7 @@ fn image(file: &Path) -> Result<(u64, u64)> {
 /// description of one program or in the one a whole partition shares, and
 /// the directory reads the whole of its description directory at once, so
 /// that one file it cannot make sense of leaves it describing nothing.
-pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
+pub fn publish_descriptions(wanted: &[String], bundle_libs: Option<&Path>) -> Result<()> {
     let into = Path::new(RECOVERY_DESCRIPTIONS);
     fs::create_dir_all(into).with_context(|| format!("make {}", into.display()))?;
     // Both directories read these as the users their init scripts name,
@@ -242,8 +385,9 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o644)).with_context(|| format!("let every user read {}", to.display()))?;
     let rewritten = say_framework(into)?;
     if !Path::new("/system/lib64/libbinder_ndk.so").exists() && Path::new(INSTALLED_DIRECTORY_PROGRAM).is_file() {
-        return use_installed_directory(wanted, rewritten);
+        return use_installed_directory(wanted, rewritten, bundle_libs);
     }
+    let _ = fs::remove_file(skyward_binder::service::DIRECTORY_SDK);
     // The directory reads the descriptions once and keeps to them, so one
     // that read them before these were written has to start again to see
     // these. One an earlier run of the recovery service had start again
@@ -275,7 +419,9 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
 /// What has registered with the service directory, each with the init
 /// service whose process serves it; the directory's own entry is left out.
 fn registered() -> Result<Vec<(String, String)>> {
-    let Some(directory) = crate::services::running(DIRECTORY_PROGRAM) else { return Ok(Vec::new()) };
+    let Some(directory) = crate::services::running(DIRECTORY_PROGRAM).or_else(|| crate::services::running(INSTALLED_DIRECTORY_PROGRAM)) else {
+        return Ok(Vec::new());
+    };
     let binder = skyward_binder::driver::Binder::open()?;
     let started = skyward_sys::props(SERVICE_PIDS);
     let mut out = Vec::new();
@@ -359,18 +505,37 @@ fn installed_sdk() -> Result<u32> {
     anyhow::bail!("{INSTALLED_BUILD_PROP} gives no SDK version")
 }
 
+fn stderr_tail(path: &Path) -> String {
+    let Ok(bytes) = fs::read(path) else { return String::new() };
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let start = trimmed.len().saturating_sub(512);
+    let mut i = start;
+    while !trimmed.is_char_boundary(i) {
+        i += 1;
+    }
+    format!(": {}", &trimmed[i..])
+}
+
 /// Switch `/dev/binder` to the installed system's own `servicemanager` when the
 /// recovery lacks `libbinder_ndk.so` and vendor services therefore load the
 /// installed system's `libbinder_ndk.so` / `libbinder.so`.
-fn use_installed_directory(wanted: &[String], rewritten: usize) -> Result<()> {
-    ensure_early_loader()?;
+fn use_installed_directory(wanted: &[String], rewritten: usize, bundle_libs: Option<&Path>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+
+    let runtime = ensure_early_loader()?;
+    ensure_vendor_linker_config(bundle_libs, &runtime)?;
     let sdk = installed_sdk()?;
-    fs::create_dir_all(skyward_sys::RUN).with_context(|| format!("make {}", skyward_sys::RUN))?;
-    fs::write(skyward_binder::service::DIRECTORY_SDK, format!("{sdk}\n"))
-        .with_context(|| format!("write {}", skyward_binder::service::DIRECTORY_SDK))?;
+    let sdk_text = format!("{sdk}\n");
+    let sdk_path = Path::new(skyward_binder::service::DIRECTORY_SDK);
+    let previous_sdk = fs::read_to_string(sdk_path).ok();
 
     let was = crate::services::running(INSTALLED_DIRECTORY_PROGRAM);
-    if was.is_some() && rewritten == 0 {
+    if was.is_some() && rewritten == 0 && previous_sdk.as_deref() == Some(sdk_text.as_str()) {
         let binder = skyward_binder::driver::Binder::open()?;
         let mut all_declared = true;
         for name in wanted {
@@ -385,6 +550,14 @@ fn use_installed_directory(wanted: &[String], rewritten: usize) -> Result<()> {
             return Ok(());
         }
     }
+
+    // Read what is registered and the context manager's UID/GID while the
+    // previous directory is still running and DIRECTORY_SDK still matches it.
+    let registered = registered()?;
+    let directory_ids = crate::services::running(DIRECTORY_PROGRAM)
+        .or(was)
+        .and_then(|pid| fs::metadata(format!("/proc/{pid}")).ok())
+        .map(|meta| (meta.uid(), meta.gid()));
 
     if skyward_sys::prop(&format!("init.svc.{DIRECTORY_SERVICE}")).as_deref() == Some("running") {
         skyward_sys::set_prop("ctl.stop", DIRECTORY_SERVICE).context("have init stop the recovery service directory")?;
@@ -408,24 +581,63 @@ fn use_installed_directory(wanted: &[String], rewritten: usize) -> Result<()> {
         }
     }
 
-    let _child = std::process::Command::new(INSTALLED_DIRECTORY_PROGRAM)
-        .env("LD_LIBRARY_PATH", INSTALLED_DIRECTORY_LIBS)
+    let restore_sdk = |previous: &Option<String>| match previous {
+        Some(text) => {
+            let _ = fs::write(sdk_path, text);
+        }
+        None => {
+            let _ = fs::remove_file(sdk_path);
+        }
+    };
+
+    fs::create_dir_all(skyward_sys::RUN).with_context(|| format!("make {}", skyward_sys::RUN))?;
+    fs::write(sdk_path, &sdk_text).with_context(|| format!("write {}", sdk_path.display()))?;
+
+    let stderr_path = Path::new(skyward_sys::RUN).join("servicemanager.stderr");
+    let stderr_stdio = fs::File::create(&stderr_path).map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null());
+    let mut cmd = std::process::Command::new(INSTALLED_DIRECTORY_PROGRAM);
+    cmd.env("LD_LIBRARY_PATH", INSTALLED_DIRECTORY_LIBS)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("start the installed service directory")?;
+        .stderr(stderr_stdio);
+    if let Some((uid, gid)) = directory_ids
+        && (uid != 0 || gid != 0)
+    {
+        cmd.uid(uid).gid(gid);
+    }
+    let mut child = match cmd.spawn().context("start the installed service directory") {
+        Ok(child) => child,
+        Err(e) => {
+            restore_sdk(&previous_sdk);
+            return Err(e);
+        }
+    };
 
     let until = Instant::now() + Duration::from_secs(10);
     loop {
+        if let Some(status) = child.try_wait().context("wait on the installed service directory")? {
+            restore_sdk(&previous_sdk);
+            anyhow::bail!("the installed service directory exited with {status}{}", stderr_tail(&stderr_path));
+        }
         let now = crate::services::running(INSTALLED_DIRECTORY_PROGRAM);
         if now.is_some() && now != was && crate::services::reachable() {
             break;
         }
         if Instant::now() >= until {
-            anyhow::bail!("the installed service directory did not come up");
+            let _ = child.kill();
+            let _ = child.wait();
+            restore_sdk(&previous_sdk);
+            anyhow::bail!("the installed service directory did not come up{}", stderr_tail(&stderr_path));
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = std::thread::Builder::new().name("reap-sm".into()).spawn(move || {
+        let _ = child.wait();
+    });
+
+    if !registered.is_empty() {
+        register_again(&registered)?;
     }
 
     skyward_sys::kmsg(&format!("the installed service directory is up (SDK {sdk})"))?;
@@ -448,5 +660,28 @@ fn answering_again(was: Option<u32>) -> Result<()> {
             anyhow::bail!("the service directory did not come back");
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_linker_config_inserts_dirs_before_first_section_and_isolates_namespaces() {
+        let base = "dir.recovery = /system/bin\n[recovery]\nnamespace.default.isolated = false\nnamespace.default.search.paths = /system/${LIB}\n";
+        let llndk = vec!["libbinder_ndk.so".to_string(), "liblog.so".to_string()];
+        let out = build_vendor_linker_config(base, Some(Path::new("/apex/com.android.vndk.v32/lib64")), Some(Path::new("/apex/com.android.runtime")), &llndk);
+        let dir_vendor = out.find("dir.vendor = /vendor/bin\n").unwrap();
+        let dir_odm = out.find("dir.odm = /odm/bin\n").unwrap();
+        let recovery_hdr = out.find("[recovery]\n").unwrap();
+        let vendor_hdr = out.find("[vendor]\n").unwrap();
+        assert!(dir_vendor < recovery_hdr && dir_odm < recovery_hdr);
+        assert!(vendor_hdr > recovery_hdr);
+        assert!(out.contains("namespace.default.search.paths = /vendor/lib64:/vendor/lib64/hw:/odm/lib64:/odm/lib64/hw:/apex/com.android.vndk.v32/lib64\n"));
+        assert!(out.contains("namespace.default.link.system.shared_libs = libbinder_ndk.so:liblog.so\n"));
+        assert!(out.contains("namespace.default.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so\n"));
+        assert!(out.contains("namespace.runtime.search.paths = /apex/com.android.runtime/lib64/bionic:/mnt/system/system/lib64/bootstrap\n"));
+        assert!(!out.contains("link.system.shared_libs = libbinder.so"));
     }
 }

@@ -167,20 +167,13 @@ fn main() -> Result<()> {
             // and pins /dev/binderfs/hwbinder's context manager UID to 0, causing
             // BINDER_SET_CONTEXT_MGR bad uid 1000 != 0 when Skyward starts
             // /mnt/system_ext/bin/hwservicemanager as system.
-            if let Some(init_rc) = rd.find("system/etc/init/hw/init.rc") {
-                let text = String::from_utf8_lossy(&init_rc.data);
-                let patched = text
-                    .replace("start phoenix_recovery", "# start phoenix_recovery")
-                    .replace(
-                        "service phoenix_recovery /system/bin/phoenix_recovery",
-                        "service phoenix_recovery /system/bin/phoenix_recovery\n    disabled",
-                    )
-                    .replace(
-                        "service hwservicemanager /system/bin/hwservicemanager",
-                        "service hwservicemanager /system/bin/hwservicemanager\n    disabled",
-                    );
+            let rc_names: Vec<String> = rd.entries.iter().filter(|e| e.name.ends_with(".rc")).map(|e| e.name.clone()).collect();
+            for name in rc_names {
+                let Some(rc) = rd.find(&name) else { continue };
+                let text = String::from_utf8_lossy(&rc.data).into_owned();
+                let patched = patch_init_rc(&text);
                 if patched != text {
-                    rd.replace("system/etc/init/hw/init.rc", patched.into_bytes())?;
+                    rd.replace(&name, patched.into_bytes())?;
                 }
             }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
@@ -295,6 +288,60 @@ fn without(props: &[u8], names: &[&str]) -> Vec<u8> {
     out
 }
 
+/// Disable `phoenix_recovery` and stock `hwservicemanager` service blocks
+/// and comment out explicit starts of `phoenix_recovery` without affecting
+/// comments, prefix-matching service names, or already-disabled blocks.
+fn patch_init_rc(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut block_header: Option<usize> = None;
+    let mut block_has_disabled = false;
+
+    let flush = |out: &mut Vec<String>, header: &mut Option<usize>, has_disabled: &mut bool| {
+        if let Some(idx) = header.take()
+            && !*has_disabled
+        {
+            out.insert(idx + 1, "    disabled".to_string());
+        }
+        *has_disabled = false;
+    };
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let cr = if raw_line.ends_with('\r') { "\r" } else { "" };
+        let trimmed = line.trim_start();
+        let is_blank_or_comment = trimmed.is_empty() || trimmed.starts_with('#');
+        let is_indented = !is_blank_or_comment && trimmed.len() < line.len();
+
+        if !is_blank_or_comment && !is_indented {
+            flush(&mut out, &mut block_header, &mut block_has_disabled);
+            let mut parts = trimmed.split_whitespace();
+            if parts.next() == Some("service") && matches!(parts.next(), Some("phoenix_recovery" | "hwservicemanager")) {
+                block_header = Some(out.len());
+            }
+            out.push(raw_line.to_string());
+            continue;
+        }
+
+        if is_indented {
+            let mut parts = trimmed.split_whitespace();
+            let first = parts.next();
+            let second = parts.next();
+            if block_header.is_some() && first == Some("disabled") && second.is_none() {
+                block_has_disabled = true;
+            }
+            if matches!(first, Some("start" | "restart" | "enable")) && second == Some("phoenix_recovery") {
+                let indent = &line[..line.len() - trimmed.len()];
+                out.push(format!("{indent}# {trimmed}{cr}"));
+                continue;
+            }
+        }
+
+        out.push(raw_line.to_string());
+    }
+    flush(&mut out, &mut block_header, &mut block_has_disabled);
+    out.join("\n")
+}
+
 /// Write `bytes`, the image `img` makes, to `out`.
 fn write(out: &Path, img: &BootImage, bytes: &[u8]) -> Result<()> {
     std::fs::write(out, bytes).with_context(|| format!("write {}", out.display()))?;
@@ -403,5 +450,45 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
         assert_eq!(out, b"a=1\n");
         let kept = without(b"a=1\nb=2", &BUILD_VERSION);
         assert_eq!(kept, b"a=1\nb=2");
+    }
+
+    #[test]
+    fn patch_init_rc_disables_only_exact_services_once_and_comments_exact_starts() {
+        let input = "\
+on boot
+    # start phoenix_recovery
+    start phoenix_recovery
+    restart phoenix_recovery
+    start phoenix_recovery_helper
+
+service phoenix_recovery /system/bin/phoenix_recovery
+    class default
+
+service hwservicemanager /system/bin/hwservicemanager
+    class default
+    disabled
+
+service hwservicemanager_extra /system/bin/hwservicemanager_extra
+    class default
+";
+        let expected = "\
+on boot
+    # start phoenix_recovery
+    # start phoenix_recovery
+    # restart phoenix_recovery
+    start phoenix_recovery_helper
+
+service phoenix_recovery /system/bin/phoenix_recovery
+    disabled
+    class default
+
+service hwservicemanager /system/bin/hwservicemanager
+    class default
+    disabled
+
+service hwservicemanager_extra /system/bin/hwservicemanager_extra
+    class default
+";
+        assert_eq!(patch_init_rc(input), expected);
     }
 }

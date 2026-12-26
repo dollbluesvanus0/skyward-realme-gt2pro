@@ -121,11 +121,14 @@ pub(crate) fn libraries_of(path: &str, bundle: Option<&Path>) -> Vec<String> {
         && !Path::new("/system/lib64/libbinder_ndk.so").exists()
         && std::fs::read(path).is_ok_and(|b| b.windows(16).any(|w| w == b"libbinder_ndk.so"))
     {
+        // Fallback when isolated linker namespaces are unavailable: keep
+        // `shared` ahead of `bundle` so `libbinder_ndk.so` resolves its
+        // matching `libbinder.so` rather than an older VNDK copy.
         return own
             .iter()
             .filter(|l| **l != "/system/lib64")
-            .chain(shared.iter())
             .map(|l| l.to_string())
+            .chain(shared.iter().map(|l| l.to_string()))
             .chain(bundle)
             .chain(std::iter::once("/system/lib64".to_string()))
             .collect();
@@ -418,10 +421,11 @@ fn started(phone: &Phone, program: &Program, ready: Ready, registers: Vec<String
         Ready::Service(name) => (None, Some(name), None),
         Ready::HardwareService(name) => (None, None, Some(name)),
     };
+    let actual_path = phone.started_from(&program.path);
     let service = Service {
-        path: phone.started_from(&program.path),
+        libraries: libraries_of(&actual_path, phone.bundle.as_deref()),
+        path: actual_path,
         args: program.args.clone(),
-        libraries: libraries_of(&program.path, phone.bundle.as_deref()),
         oneshot: false,
         ready_property,
         ready_service,

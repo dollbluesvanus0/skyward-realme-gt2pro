@@ -55,12 +55,36 @@ pub enum BootControl<'a> {
     Older(Handle<'a>),
 }
 
+fn open_and<T>(f: impl FnOnce(&BootControl<'_>) -> Result<T>) -> Result<T> {
+    let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
+    let control = BootControl::open(&binder, &hardware)?;
+    f(&control)
+}
+
 /// The slot the bootloader starts next, as the running boot control tells
 /// it.
 pub fn next_slot() -> Result<Slot> {
-    let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
-    let control = BootControl::open(&binder, &hardware)?;
-    control.active()
+    open_and(|control| control.active())
+}
+
+/// What the running boot control holds of both slots.
+pub fn slots_now() -> Result<BootSlots> {
+    open_and(|control| control.slots())
+}
+
+/// Have the bootloader start `slot` next.
+pub fn set_active_slot(slot: Slot) -> Result<()> {
+    open_and(|control| control.set_active(slot))
+}
+
+/// Where an update stands, as the bootloader is told.
+pub fn merge_status_now() -> Result<MergeStatus> {
+    open_and(|control| control.merge_status())
+}
+
+/// Tell the bootloader where an update stands.
+pub fn set_merge_status_now(status: MergeStatus) -> Result<()> {
+    open_and(|control| control.set_merge_status(status))
 }
 
 /// Call `method` of the newer kind with what `args` writes, and read what

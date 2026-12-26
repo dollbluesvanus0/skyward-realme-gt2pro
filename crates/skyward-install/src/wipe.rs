@@ -73,7 +73,7 @@ fn check(metadata: &Metadata, phone: &Phone, tags: &str) -> Result<(), Refusal> 
         return Err(Refusal::NotBrick(kind.to_string()));
     }
     let devices = metadata.get("pre-device").unwrap_or_default();
-    if !devices.split('|').any(|name| name.trim() == phone.device) {
+    if !crate::package::device_listed(&phone.device, devices) {
         return Err(Refusal::OtherDevice(devices.to_string()));
     }
     match metadata.get("serialno") {
@@ -132,6 +132,9 @@ mod tests {
         assert_eq!(check(&other, &phone(), "test-keys"), Err(Refusal::OtherDevice("aurora|dagger".into())));
         let serials = metadata(&["ota-type=BRICK", "pre-device=ishtar", "serialno=1234abcd"]);
         assert_eq!(check(&serials, &phone(), "test-keys"), Err(Refusal::OtherSerial));
+        let upper = metadata(&["ota-type=BRICK", "pre-device=RMX3300|RMX3301"]);
+        let rmx = Phone { device: "rmx3301".into(), serial: "9c81e796".into(), installed: None };
+        assert_eq!(check(&upper, &rmx, "test-keys"), Ok(()));
     }
 
     #[test]

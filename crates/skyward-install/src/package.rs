@@ -149,7 +149,7 @@ pub fn check(update: &Update, phone: &Phone) -> Result<(), Refusal> {
         return Err(Refusal::NotAb(kind.to_string()));
     }
     let devices = m.get("pre-device").unwrap_or_default();
-    if !listed(&phone.device, devices) {
+    if !device_listed(&phone.device, devices) {
         return Err(Refusal::OtherDevice(devices.to_string()));
     }
     if let Some(serials) = m.get("serialno")
@@ -177,6 +177,48 @@ pub fn check(update: &Update, phone: &Phone) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// Generic single-system-image placeholders that stock recovery `prop.default`
+/// files leave in `ro.product.device` instead of the phone's codename.
+const GENERIC_DEVICES: &[&str] = &["ossi", "qssi"];
+
+/// Pick the phone's device name from `ro.product.device`, falling back to
+/// the recovery's configured codename when the property is unset, empty, or a
+/// generic SSI placeholder.
+pub fn resolve_device(prop_device: Option<&str>, codename: Option<&str>) -> Option<String> {
+    if let Some(name) = prop_device.map(str::trim).filter(|n| !n.is_empty())
+        && !GENERIC_DEVICES.iter().any(|g| name.eq_ignore_ascii_case(g))
+    {
+        return Some(name.to_string());
+    }
+    codename.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+/// The phone's device name for package checks: `ro.product.device`, unless
+/// it is unset or a generic SSI placeholder, in which case the codename from
+/// `/skyward/device.toml` is used.
+#[cfg(target_os = "android")]
+pub fn current_device() -> Result<String> {
+    let prop_device = skyward_sys::prop("ro.product.device");
+    if let Some(name) = resolve_device(prop_device.as_deref(), None) {
+        return Ok(name);
+    }
+    let path = std::path::Path::new("/").join(skyward_config::ramdisk::CONFIG);
+    let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let codename = skyward_config::codename(&text).with_context(|| format!("read codename from {}", path.display()))?;
+    resolve_device(prop_device.as_deref(), Some(&codename)).context("ro.product.device is unset or generic and device.toml has no codename")
+}
+
+/// Whether `name` is one of the non-empty `|`-separated device names in
+/// `list`, ignoring ASCII case (e.g. Oplus packages list `RMX3301`).
+pub(crate) fn device_listed(name: &str, list: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && list.split('|').any(|n| {
+            let n = n.trim();
+            !n.is_empty() && n.eq_ignore_ascii_case(name)
+        })
 }
 
 /// Whether `name` is one of the `|`-separated names in `list`.
@@ -253,6 +295,32 @@ METADATA_SIZE=1024
         assert_eq!(check(&update_with(&ours, PROPERTIES_TEXT), &phone()), Ok(()));
         let block = METADATA_TEXT.replace("ota-type=AB", "ota-type=BLOCK");
         assert_eq!(check(&update_with(&block, PROPERTIES_TEXT), &phone()), Err(Refusal::NotAb("BLOCK".into())));
+    }
+
+    #[test]
+    fn device_matching_ignores_ascii_case_and_empty_entries() {
+        let rmx = Phone { device: "rmx3301".into(), serial: "9c81e796".into(), installed: None };
+        let oplus = METADATA_TEXT.replace("pre-device=ishtar", "pre-device=RED8ACL1|RE547F|RMX3300|RMX3301|ferrarri|ferrari");
+        assert_eq!(check(&update_with(&oplus, PROPERTIES_TEXT), &rmx), Ok(()));
+        let spaced = METADATA_TEXT.replace("pre-device=ishtar", "pre-device=nezha |  | RMX3301 ");
+        assert_eq!(check(&update_with(&spaced, PROPERTIES_TEXT), &rmx), Ok(()));
+        let empty = Phone { device: " ".into(), serial: "9c81e796".into(), installed: None };
+        assert_eq!(check(&update_with(&spaced, PROPERTIES_TEXT), &empty), Err(Refusal::OtherDevice("nezha |  | RMX3301".into())));
+        let other = METADATA_TEXT.replace("pre-device=ishtar", "pre-device=RMX3300|RE547F");
+        assert_eq!(check(&update_with(&other, PROPERTIES_TEXT), &rmx), Err(Refusal::OtherDevice("RMX3300|RE547F".into())));
+        let serial_case = format!("{METADATA_TEXT}serialno=2674DC3E\n");
+        assert_eq!(check(&update_with(&serial_case, PROPERTIES_TEXT), &phone()), Err(Refusal::OtherSerial));
+    }
+
+    #[test]
+    fn generic_ssi_device_props_fall_back_to_codename() {
+        assert_eq!(resolve_device(Some("ishtar"), Some("ishtar")).as_deref(), Some("ishtar"));
+        assert_eq!(resolve_device(Some("ossi"), Some("rmx3301")).as_deref(), Some("rmx3301"));
+        assert_eq!(resolve_device(Some("QSSI"), Some("rmx3301")).as_deref(), Some("rmx3301"));
+        assert_eq!(resolve_device(Some("  "), Some("rmx3301")).as_deref(), Some("rmx3301"));
+        assert_eq!(resolve_device(None, Some("rmx3301")).as_deref(), Some("rmx3301"));
+        assert_eq!(resolve_device(Some("ossi"), None), None);
+        assert_eq!(resolve_device(Some("RE547F"), Some("rmx3301")).as_deref(), Some("RE547F"));
     }
 
     #[test]

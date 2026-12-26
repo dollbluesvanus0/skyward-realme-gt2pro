@@ -15,10 +15,9 @@ const KEY_BLOB: i64 = 0;
 /// database is opened as it lies, without being written to or waiting on
 /// anyone, since the phone it belongs to is not running.
 pub fn key_blob(database: &Path, alias: &str) -> Result<Vec<u8>> {
-    let at = format!("file:{}?immutable=1", database.display());
-    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-    let db = rusqlite::Connection::open_with_flags(&at, flags).with_context(|| format!("open {}", database.display()))?;
+    let db = crate::sqlite::open_read_only(database)?;
     let mut query = db
+        .conn
         .prepare(
             "SELECT b.blob FROM blobentry b JOIN keyentry k ON b.keyentryid = k.id
              WHERE k.alias = ?1 AND b.subcomponent_type = ?2 ORDER BY b.id DESC LIMIT 1",

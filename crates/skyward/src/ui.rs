@@ -111,7 +111,14 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let max = read("max_brightness")?;
+        let top = match normal_max(max) {
+            Ok(top) => top,
+            Err(e) => {
+                skyward_sys::kmsg(&format!("backlight normal maximum unknown, using max_brightness {max}: {e:#}"))?;
+                max
+            }
+        };
         let level = read("brightness")?;
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
@@ -173,7 +180,7 @@ fn normal_max(max: u32) -> Result<u32> {
     };
     let (normal, full) = NORMAL_MAX
         .iter()
-        .find(|(normal, _)| node.join(normal).exists())
+        .find(|(normal, full)| node.join(normal).exists() && node.join(full).exists())
         .with_context(|| format!("panel {name} gives its normal maximum as none of {NORMAL_MAX:?}"))?;
     let (normal, full) = (cell(normal)?, cell(full)?);
     ensure!(normal > 0 && normal <= full, "panel {name}: normal maximum {normal} out of {full}");
@@ -1278,7 +1285,13 @@ impl<'a> Pages<'a> {
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
-        let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
+        let haptics = match cfg.haptics.as_ref().map(Haptics::open).transpose() {
+            Ok(haptics) => haptics,
+            Err(e) => {
+                skyward_sys::kmsg(&format!("haptics not opened: {e:#}"))?;
+                None
+            }
+        };
         let backlight = Backlight::open()?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,

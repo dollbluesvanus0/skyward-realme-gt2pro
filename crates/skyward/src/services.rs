@@ -115,7 +115,7 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
     }
     let who = Credentials::of(&s, known)?;
     let given = Given::of(program, known)?;
-    if who.uid != 0 && carries_capabilities(&s.path)? {
+    if !use_installed_linker(&s.path) && who.uid != 0 && carries_capabilities(&s.path)? {
         bring_within_reach(&s)?;
     }
     Ok((s, who, given))
@@ -446,20 +446,52 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
 /// variable that names it, finding its libraries where it names them, and
 /// as `who`. Where init sets it folders of libraries of its own, they are
 /// searched after those it is given here.
+fn use_installed_linker(path: &str) -> bool {
+    use std::io::Read;
+    if Path::new("/system/lib64/libbinder_ndk.so").exists()
+        || !Path::new(skyward_binder::service::DIRECTORY_SDK).exists()
+        || !Path::new(crate::secure::EARLY_LOADER).exists()
+        || !Path::new(crate::secure::LINKER_CONFIG).is_file()
+    {
+        return false;
+    }
+    if !matches!(path.split('/').nth(1), Some("vendor" | "odm")) {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else { return false };
+    let mut header = [0u8; 5];
+    file.read_exact(&mut header).is_ok() && &header[..4] == b"\x7fELF" && header[4] == 2
+}
+
 fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Command {
-    let mut cmd = Command::new(&s.path);
+    let isolated = use_installed_linker(&s.path);
+    let mut cmd = if isolated {
+        let mut c = Command::new(crate::secure::EARLY_LOADER);
+        c.arg(&s.path);
+        c
+    } else {
+        Command::new(&s.path)
+    };
     cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut libraries = s.libraries.clone();
-    for (name, value) in &given.environment {
-        match name == LIBRARY_PATH {
-            true => libraries.push(value.clone()),
-            false => {
+    if isolated {
+        for (name, value) in &given.environment {
+            if name != LIBRARY_PATH {
                 cmd.env(name, value);
             }
         }
-    }
-    if !libraries.is_empty() {
-        cmd.env(LIBRARY_PATH, libraries.join(":"));
+    } else {
+        let mut libraries = s.libraries.clone();
+        for (name, value) in &given.environment {
+            match name == LIBRARY_PATH {
+                true => libraries.push(value.clone()),
+                false => {
+                    cmd.env(name, value);
+                }
+            }
+        }
+        if !libraries.is_empty() {
+            cmd.env(LIBRARY_PATH, libraries.join(":"));
+        }
     }
     for (variable, socket) in handed {
         cmd.env(variable, socket.as_raw_fd().to_string());
@@ -570,9 +602,23 @@ pub fn reachable() -> bool {
 
 /// A process already running `path`.
 pub fn running(path: &str) -> Option<u32> {
+    let wanted = Path::new(path);
     fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
         let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-        (fs::read_link(e.path().join("exe")).ok()? == Path::new(path)).then_some(pid)
+        let exe = fs::read_link(e.path().join("exe")).ok()?;
+        if exe == wanted {
+            return Some(pid);
+        }
+        if exe.file_name() == Some(std::ffi::OsStr::new("linker64")) {
+            let cmdline = fs::read(e.path().join("cmdline")).ok()?;
+            let mut parts = cmdline.split(|&b| b == 0);
+            let first = parts.next()?;
+            let second = parts.next();
+            if first == path.as_bytes() || (first == crate::secure::EARLY_LOADER.as_bytes() && second == Some(path.as_bytes())) {
+                return Some(pid);
+            }
+        }
+        None
     })
 }
 

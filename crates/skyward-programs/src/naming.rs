@@ -103,10 +103,11 @@ fn run(phone: &Phone, command: &[String]) -> Result<Started> {
         None => (&words[..0], &words[1..]),
     };
     ensure!(!program.is_empty(), "`{}` names no program", line());
+    let actual_path = phone.started_from(&program[0]);
     let service = Service {
-        path: phone.started_from(&program[0]),
+        libraries: libraries_of(&actual_path, phone.bundle.as_deref()),
+        path: actual_path,
         args: program[1..].to_vec(),
-        libraries: libraries_of(&program[0], phone.bundle.as_deref()),
         oneshot: true,
         ready_property: None,
         ready_service: None,

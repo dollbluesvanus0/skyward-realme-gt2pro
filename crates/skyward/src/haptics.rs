@@ -158,11 +158,13 @@ fn resonance(file: &str) -> Result<f32> {
     let text = fs::read_to_string(file).with_context(|| format!("read {file}"))?;
     let value: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
     ensure!(value > 0, "{file} says the motor swings at 0 Hz");
-    if file.ends_with("t_lra_us") {
-        Ok(1_000_000.0 / value as f32)
+    let hz = if file.ends_with("t_lra_us") {
+        1_000_000.0 / value as f32
     } else {
-        Ok(value as f32 / 10.0)
-    }
+        value as f32 / 10.0
+    };
+    ensure!(hz.is_finite() && (20.0..=1000.0).contains(&hz), "{file} gives an unreasonable resonant frequency {hz} Hz");
+    Ok(hz)
 }
 
 /// A click as the driver loaded it: the slot the kernel keeps it in, and

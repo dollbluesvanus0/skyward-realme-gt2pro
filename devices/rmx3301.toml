@@ -1,7 +1,8 @@
 # Experimental Realme GT 2 Pro configuration, based on the global Android 15 OTA.
 # Runtime behaviour on RMX3300 and on realme UI 7 ports is unverified.
 # Stock init supplies the touch driver and its recovery touchDaemon.
-# WLAN and haptics need device verification before their configuration is added.
+# WLAN needs device verification before its configuration is added.
+# Haptics resonance path/strength are experimental and non-fatal if absent.
 [device]
 codename = "rmx3301"
 brand = "realme"
@@ -18,6 +19,16 @@ diagonal = 6.7
 version = "RMX3301_15.0.0.1410(EX01)"
 package = "https://gauss-componentotamanual.allawnofs.com/remove-6260825e69931e5dadaf3b77f86eb909/component-ota/26/03/02/0a22d5070bab4cff91e1d4e07d3c2ef0.zip"
 recovery = "2cc1f37d4432311a7af04a418314bfeed09d0e2b3a67f6af54d468feffc603e0"
+
+# Stock init.rc comments out mounting modem, leaving /vendor/firmware_mnt and
+# /firmware unmounted so Qualcomm TZ/TEE loaders cannot read trustlet images.
+[firmware]
+partition = "modem"
+
+# Ensure /mnt/vendor/persist is mounted even if stock init.rc raced ueventd;
+# KeyMint rollback-protected keys rely on TEE listener storage there.
+[partitions]
+mounted = ["persist"]
 
 [haptics]
 resonance = "/sys/class/qcom-haptics/t_lra_us"

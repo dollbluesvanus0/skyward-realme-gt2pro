@@ -37,7 +37,7 @@ impl Encryption {
             .iter()
             .find_map(|(theirs, kernels)| (*theirs == name).then_some(*kernels))
             .with_context(|| format!("no cipher here is the {name} the phone names"))?;
-        Ok(Some(Encryption { cipher: cipher.to_string(), wrapped: rest == "wrappedkey_v0" }))
+        Ok(Some(Encryption { cipher: cipher.to_string(), wrapped: rest.split(['+', ':']).any(|part| part == "wrappedkey_v0") }))
     }
 }
 
@@ -109,6 +109,8 @@ mod tests {
     fn the_phones_own_words_for_the_cipher_become_the_kernels() {
         let e = entry("metadata_encryption=aes-256-xts:wrappedkey_v0,keydirectory=/metadata/vold/metadata_encryption");
         assert_eq!(Encryption::of(&e).unwrap(), Some(Encryption { cipher: "aes-xts-plain64".into(), wrapped: true }));
+        let extra = entry("metadata_encryption=aes-256-xts:wrappedkey_v0+inlinecrypt_optimized");
+        assert_eq!(Encryption::of(&extra).unwrap(), Some(Encryption { cipher: "aes-xts-plain64".into(), wrapped: true }));
         let plain = entry("metadata_encryption=adiantum");
         assert_eq!(Encryption::of(&plain).unwrap(), Some(Encryption { cipher: "xchacha12,aes-adiantum-plain64".into(), wrapped: false }));
     }

@@ -4,8 +4,14 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// Where the phone's own partitions keep the table.
+/// Where the phone's own partitions keep the table; each partition's first
+/// existing file is read so `fstab.default` acts as a fallback without
+/// duplicating `fstab.qcom`.
 pub const FILES: [&str; 2] = ["/vendor/etc/fstab.qcom", "/odm/etc/fstab.qcom"];
+const FALLBACK_FILES: [[&str; 2]; 2] = [
+    ["/vendor/etc/fstab.qcom", "/vendor/etc/fstab.default"],
+    ["/odm/etc/fstab.qcom", "/odm/etc/fstab.default"],
+];
 
 /// One filesystem the phone knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,13 +60,16 @@ pub fn entries(text: &str) -> Vec<Entry> {
 /// Every entry of the phone's own table, read from wherever the table is.
 fn table() -> Result<Vec<Entry>> {
     let mut out = Vec::new();
-    for file in FILES {
-        let text = match std::fs::read_to_string(file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("read {file}")),
-        };
-        out.extend(entries(&text));
+    for candidates in FALLBACK_FILES {
+        for file in candidates {
+            let text = match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("read {file}")),
+            };
+            out.extend(entries(&text));
+            break;
+        }
     }
     Ok(out)
 }
