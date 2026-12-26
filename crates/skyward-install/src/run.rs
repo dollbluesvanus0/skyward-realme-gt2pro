@@ -1006,7 +1006,7 @@ fn extract_script() -> Result<()> {
         match script::adapt_anykernel(&bytes) {
             Some(adapted) => {
                 out.write_all(&adapted).with_context(|| format!("write {BINARY}"))?;
-                let _ = kmsg("install: guarded AnyKernel3 /proc/self/attr/current writes in a subshell");
+                let _ = kmsg("install: adapted AnyKernel3 script for recovery compatibility");
             }
             None => out.write_all(&bytes).with_context(|| format!("write {BINARY}"))?,
         }

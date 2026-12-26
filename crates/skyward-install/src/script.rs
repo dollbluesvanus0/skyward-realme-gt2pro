@@ -100,25 +100,43 @@ impl Bar {
     }
 }
 
-/// Wrap AnyKernel3's builtin `echo ... > /proc/self/attr/current` writes in
-/// a subshell using `/system/bin/echo` so recoveries whose sepolicy lacks `su`
-/// (where Android's `mksh` and `busybox ash` abort the whole script with exit
-/// code 1 on a failed builtin write to `/proc/self/attr/current`) continue
-/// running. Returns `None` when no change is needed.
+/// Adapt AnyKernel3's `update-binary` for recovery compatibility:
+///
+/// 1. Wrap builtin `echo ... > /proc/self/attr/current` writes in a subshell
+///    using `/system/bin/echo` so recoveries whose sepolicy lacks `su` (where
+///    Android's `mksh` and `busybox ash` abort the whole script with exit
+///    code 1 on a failed builtin write to `/proc/self/attr/current`) continue
+///    running.
+/// 2. Snapshot `getprop` right before `setup_env` and install a static
+///    busybox-backed `$AKHOME/bin/getprop` fallback. When AnyKernel3's
+///    `mount_apex` wipes `/apex` and fails to mount EROFS APEXes before
+///    bind-mounting the system's `/system` over recovery's `/system`,
+///    `/system/bin/linker64` becomes a dangling symlink and dynamic
+///    `/system/bin/getprop` stops executing, causing `ak3-core.sh` to lose
+///    `ro.boot.slot_suffix` on bootconfig devices.
+///
+/// Returns `None` when no change is needed.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn adapt_anykernel(bytes: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
     if !text.contains("AnyKernel3") && !text.contains("ak3-core.sh") {
         return None;
     }
+    let has_getprop_shim = text.contains("SKYWARD_GETPROP");
     let mut changed = false;
-    let mut out = String::with_capacity(text.len() + 64);
+    let mut injected_getprop = false;
+    let mut out = String::with_capacity(text.len() + 768);
     for chunk in text.split_inclusive('\n') {
         let (line, nl) = chunk.strip_suffix('\n').map_or((chunk, ""), |l| (l, "\n"));
         let (line, cr) = line.strip_suffix('\r').map_or((line, ""), |l| (l, "\r"));
         let trimmed = line.trim_start();
         let indent = &line[..line.len() - trimmed.len()];
-        if let Some(wrapped) = wrap_attr_current_write(trimmed) {
+        if !has_getprop_shim && !injected_getprop && matches!(trimmed.trim_end(), "setup_env;" | "setup_env") {
+            out.push_str(GETPROP_SHIM);
+            out.push_str(chunk);
+            injected_getprop = true;
+            changed = true;
+        } else if let Some(wrapped) = wrap_attr_current_write(trimmed) {
             out.push_str(indent);
             out.push_str(&wrapped);
             out.push_str(cr);
@@ -130,6 +148,36 @@ pub(crate) fn adapt_anykernel(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     changed.then(|| out.into_bytes())
 }
+
+#[cfg(any(target_os = "android", test))]
+const GETPROP_SHIM: &str = r#"if [ -x "$AKHOME/tools/busybox" ] && [ -x /system/bin/getprop ]; then
+  /system/bin/getprop > "$AKHOME/.skyward-props" 2>/dev/null || true
+  case "$AKHOME" in
+    *" "*) ;;
+    *)
+      cat > "$AKHOME/bin/getprop" <<SKYWARD_GETPROP
+#!$AKHOME/tools/busybox sh
+if [ \$# -eq 0 ]; then
+  out=\$(/system/bin/getprop 2>/dev/null)
+  if [ \$? -eq 0 ] && [ -n "\$out" ]; then
+    printf '%s\n' "\$out"
+    exit 0
+  fi
+  "$AKHOME/tools/busybox" cat "$AKHOME/.skyward-props"
+  exit 0
+fi
+out=\$(/system/bin/getprop "\$@" 2>/dev/null)
+if [ \$? -eq 0 ]; then
+  printf '%s\n' "\$out"
+  exit 0
+fi
+"$AKHOME/tools/busybox" awk -v k="\$1" 'index(\$0, "[" k "]: [") == 1 { v = substr(\$0, length(k) + 6); sub(/\]\$/, "", v); print v; exit }' "$AKHOME/.skyward-props"
+SKYWARD_GETPROP
+      chmod 755 "$AKHOME/bin/getprop"
+    ;;
+  esac
+fi
+"#;
 
 #[cfg(any(target_os = "android", test))]
 fn wrap_attr_current_write(trimmed: &str) -> Option<String> {
@@ -223,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn anykernel_attr_current_writes_are_guarded_and_idempotent() {
+    fn anykernel_script_is_adapted_and_idempotent() {
         let ak = "\
 # AnyKernel3 Backend
 mount_apex() {
@@ -231,14 +279,22 @@ mount_apex() {
   echo \"$shcon\" > /proc/self/attr/current 2>/dev/null;
   echo \"keep me\"
 }
+setup_env() {
+  true
+}
+setup_env;
 ";
         let adapted = String::from_utf8(adapt_anykernel(ak.as_bytes()).expect("should adapt")).unwrap();
         assert!(adapted.contains("  (/system/bin/echo \"u:r:su:s0\" > /proc/self/attr/current) 2>/dev/null || true; # work around LOS\n"));
         assert!(adapted.contains("  (/system/bin/echo \"$shcon\" > /proc/self/attr/current) 2>/dev/null || true;\n"));
         assert!(adapted.contains("  echo \"keep me\"\n"));
+        assert!(adapted.contains("setup_env() {\n  true\n}\n"));
+        let shim_at = adapted.find("SKYWARD_GETPROP").expect("should inject getprop shim");
+        let call_at = adapted.find("\nsetup_env;\n").expect("should keep setup_env call");
+        assert!(shim_at < call_at, "getprop shim must run before setup_env");
         assert!(adapt_anykernel(adapted.as_bytes()).is_none(), "must be idempotent");
 
-        let other = "#!/sbin/sh\necho \"u:r:su:s0\" > /proc/self/attr/current 2>/dev/null;\n";
+        let other = "#!/sbin/sh\necho \"u:r:su:s0\" > /proc/self/attr/current 2>/dev/null;\nsetup_env;\n";
         assert!(adapt_anykernel(other.as_bytes()).is_none(), "must leave non-AnyKernel3 scripts alone");
     }
 }
