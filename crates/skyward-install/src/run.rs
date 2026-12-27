@@ -1067,6 +1067,7 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     command
         .current_dir("/")
         .env("PATH", SCRIPT_PATH)
+        .env("TMPDIR", "/tmp")
         .stdin(Stdio::null())
         .stdout(Stdio::from(output_write.try_clone().context("share the script's output")?))
         .stderr(Stdio::from(output_write));

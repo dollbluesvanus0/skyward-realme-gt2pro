@@ -150,30 +150,30 @@ pub(crate) fn adapt_anykernel(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(target_os = "android", test))]
-const GETPROP_SHIM: &str = r#"if [ -x "$AKHOME/tools/busybox" ] && [ -x /system/bin/getprop ]; then
+const GETPROP_SHIM: &str = r#"# SKYWARD_GETPROP
+if [ -x "$AKHOME/tools/busybox" ] && [ -x /system/bin/getprop ]; then
   /system/bin/getprop > "$AKHOME/.skyward-props" 2>/dev/null || true
   case "$AKHOME" in
     *" "*) ;;
     *)
-      cat > "$AKHOME/bin/getprop" <<SKYWARD_GETPROP
-#!$AKHOME/tools/busybox sh
-if [ \$# -eq 0 ]; then
-  out=\$(/system/bin/getprop 2>/dev/null)
-  if [ \$? -eq 0 ] && [ -n "\$out" ]; then
-    printf '%s\n' "\$out"
-    exit 0
-  fi
-  "$AKHOME/tools/busybox" cat "$AKHOME/.skyward-props"
-  exit 0
-fi
-out=\$(/system/bin/getprop "\$@" 2>/dev/null)
-if [ \$? -eq 0 ]; then
-  printf '%s\n' "\$out"
-  exit 0
-fi
-"$AKHOME/tools/busybox" awk -v k="\$1" 'index(\$0, "[" k "]: [") == 1 { v = substr(\$0, length(k) + 6); sub(/\]\$/, "", v); print v; exit }' "$AKHOME/.skyward-props"
-SKYWARD_GETPROP
-      chmod 755 "$AKHOME/bin/getprop"
+      printf '%s\n' \
+        "#!$AKHOME/tools/busybox sh" \
+        "if [ \$# -eq 0 ]; then" \
+        "  out=\$(/system/bin/getprop 2>/dev/null)" \
+        "  if [ \$? -eq 0 ] && [ -n \"\$out\" ]; then" \
+        "    printf '%s\n' \"\$out\"" \
+        "    exit 0" \
+        "  fi" \
+        "  \"$AKHOME/tools/busybox\" cat \"$AKHOME/.skyward-props\"" \
+        "  exit 0" \
+        "fi" \
+        "out=\$(/system/bin/getprop \"\$@\" 2>/dev/null)" \
+        "if [ \$? -eq 0 ]; then" \
+        "  printf '%s\n' \"\$out\"" \
+        "  exit 0" \
+        "fi" \
+        "\"$AKHOME/tools/busybox\" awk -v k=\"\$1\" 'index(\$0, \"[\" k \"]: [\") == 1 { v = substr(\$0, length(k) + 6); sub(/\\]\$/, \"\", v); print v; exit }' \"$AKHOME/.skyward-props\"" \
+        > "$AKHOME/bin/getprop" && chmod 755 "$AKHOME/bin/getprop"
     ;;
   esac
 fi
