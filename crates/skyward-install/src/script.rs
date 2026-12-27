@@ -150,7 +150,7 @@ pub(crate) fn adapt_anykernel(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(target_os = "android", test))]
-const GETPROP_SHIM: &str = r#"# SKYWARD_GETPROP
+const GETPROP_SHIM: &str = r##"# SKYWARD_GETPROP
 if [ -x "$AKHOME/tools/busybox" ] && [ -x /system/bin/getprop ]; then
   /system/bin/getprop > "$AKHOME/.skyward-props" 2>/dev/null || true
   case "$AKHOME" in
@@ -177,7 +177,7 @@ if [ -x "$AKHOME/tools/busybox" ] && [ -x /system/bin/getprop ]; then
     ;;
   esac
 fi
-"#;
+"##;
 
 #[cfg(any(target_os = "android", test))]
 fn wrap_attr_current_write(trimmed: &str) -> Option<String> {
