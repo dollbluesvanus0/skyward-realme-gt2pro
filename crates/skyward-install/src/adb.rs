@@ -33,7 +33,7 @@ pub const DONE: &[u8; 8] = b"DONEDONE";
 pub const FAILED: &[u8; 8] = b"FAILFAIL";
 
 /// The most taken from the USB endpoint in one read.
-const READ_CHUNK: usize = 16 * 1024;
+const READ_CHUNK: usize = 64 * 1024;
 
 /// The block sizes the package can be served in, and the most blocks: a
 /// read never spans more than two blocks, and every block's hash is kept.

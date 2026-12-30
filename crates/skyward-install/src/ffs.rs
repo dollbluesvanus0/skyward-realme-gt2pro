@@ -10,7 +10,7 @@ use skyward_sys::usb::{resting, set};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -350,12 +350,6 @@ impl Shared {
             s = self.changed.wait(s).expect("the USB state lock is never poisoned");
         }
     }
-
-    /// The function went away before the control thread heard of it: give
-    /// it a moment to.
-    fn settle(&self) {
-        let _ = self.changed.wait_timeout(self.lock(), Duration::from_millis(10));
-    }
 }
 
 /// The bulk endpoints, which the adb connection runs over. Both are
@@ -372,13 +366,20 @@ fn aborted(e: &io::Error) -> bool {
     e.raw_os_error() == Some(libc::ESHUTDOWN)
 }
 
+/// Wait until a non-blocking endpoint can transfer, or briefly so `ready`
+/// is checked again if USB went down or waiting was cancelled.
+fn wait_io(fd: RawFd, events: libc::c_short) {
+    let mut pfd = libc::pollfd { fd, events, revents: 0 };
+    unsafe { libc::poll(&mut pfd, 1, 10) };
+}
+
 impl Link for Endpoints {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             self.shared.ready()?;
             match (&self.out).read(buf) {
                 Ok(n) => return Ok(n),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.shared.settle(),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => wait_io(self.out.as_raw_fd(), libc::POLLIN),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if aborted(&e) => return Err(io::Error::from(ErrorKind::ConnectionAborted)),
                 Err(e) => return Err(e),
@@ -391,7 +392,7 @@ impl Link for Endpoints {
             self.shared.ready()?;
             match (&self.inn).write(data) {
                 Ok(n) => data = &data[n..],
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.shared.settle(),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => wait_io(self.inn.as_raw_fd(), libc::POLLOUT),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if aborted(&e) => return Err(io::Error::from(ErrorKind::ConnectionAborted)),
                 Err(e) => return Err(e),

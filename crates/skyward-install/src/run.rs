@@ -635,7 +635,10 @@ fn reflash(ctx: &Context, kept: &Kept, next: Result<Slot>) {
     let slots = match next.and_then(|next| kept.wanted(next)) {
         Ok(slots) if slots.is_empty() => return,
         Ok(slots) => slots,
-        Err(e) => return ctx.send(Event::Reflashed(Reflash::Failed(format!("{e:#}")))),
+        Err(e) => {
+            let _ = kmsg(&format!("install: this recovery not written back: {e:#}"));
+            return ctx.send(Event::Reflashed(Reflash::Failed(format!("{e:#}"))));
+        }
     };
     let mut told: Option<Instant> = None;
     let written = kept.write(&slots, &mut |done, total| {

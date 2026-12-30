@@ -1,6 +1,7 @@
 # Experimental Realme GT 2 Pro configuration, based on the global Android 15 OTA.
 # Runtime behaviour on RMX3300 and on realme UI 7 ports is unverified.
-# Stock init supplies the touch driver and its recovery touchDaemon.
+# Stock init supplies the kernel touch driver; its recovery touchDaemon lacks
+# libbinder_ndk.so in the stock ramdisk and is disabled by skyward-pack.
 # WLAN needs device verification before its configuration is added.
 # Haptics resonance path/strength are experimental and non-fatal if absent.
 [device]

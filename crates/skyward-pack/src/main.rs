@@ -167,11 +167,15 @@ fn main() -> Result<()> {
             // and pins /dev/binderfs/hwbinder's context manager UID to 0, causing
             // BINDER_SET_CONTEXT_MGR bad uid 1000 != 0 when Skyward starts
             // /mnt/system_ext/bin/hwservicemanager as system.
+            // Oplus's recovery touchDaemon links against libbinder_ndk.so; when
+            // the stock ramdisk does not carry it, init crash-loops it every 5s.
+            let disable_touch_daemon =
+                rd.find("system/lib64/libbinder_ndk.so").is_none() && rd.find("system/lib64/bootstrap/libbinder_ndk.so").is_none();
             let rc_names: Vec<String> = rd.entries.iter().filter(|e| e.name.ends_with(".rc")).map(|e| e.name.clone()).collect();
             for name in rc_names {
                 let Some(rc) = rd.find(&name) else { continue };
                 let text = String::from_utf8_lossy(&rc.data).into_owned();
-                let patched = patch_init_rc(&text);
+                let patched = patch_init_rc(&text, disable_touch_daemon);
                 if patched != text {
                     rd.replace(&name, patched.into_bytes())?;
                 }
@@ -289,9 +293,10 @@ fn without(props: &[u8], names: &[&str]) -> Vec<u8> {
 }
 
 /// Disable `phoenix_recovery` and stock `hwservicemanager` service blocks
-/// and comment out explicit starts of `phoenix_recovery` without affecting
-/// comments, prefix-matching service names, or already-disabled blocks.
-fn patch_init_rc(text: &str) -> String {
+/// (and `touchDaemon` when `disable_touch_daemon` is set) and comment out
+/// explicit starts of those services without affecting comments,
+/// prefix-matching service names, or already-disabled blocks.
+fn patch_init_rc(text: &str, disable_touch_daemon: bool) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut block_header: Option<usize> = None;
     let mut block_has_disabled = false;
@@ -315,8 +320,11 @@ fn patch_init_rc(text: &str) -> String {
         if !is_blank_or_comment && !is_indented {
             flush(&mut out, &mut block_header, &mut block_has_disabled);
             let mut parts = trimmed.split_whitespace();
-            if parts.next() == Some("service") && matches!(parts.next(), Some("phoenix_recovery" | "hwservicemanager")) {
-                block_header = Some(out.len());
+            if parts.next() == Some("service") {
+                let name = parts.next();
+                if matches!(name, Some("phoenix_recovery" | "hwservicemanager")) || (disable_touch_daemon && name == Some("touchDaemon")) {
+                    block_header = Some(out.len());
+                }
             }
             out.push(raw_line.to_string());
             continue;
@@ -329,7 +337,9 @@ fn patch_init_rc(text: &str) -> String {
             if block_header.is_some() && first == Some("disabled") && second.is_none() {
                 block_has_disabled = true;
             }
-            if matches!(first, Some("start" | "restart" | "enable")) && second == Some("phoenix_recovery") {
+            if matches!(first, Some("start" | "restart" | "enable"))
+                && (second == Some("phoenix_recovery") || (disable_touch_daemon && second == Some("touchDaemon")))
+            {
                 let indent = &line[..line.len() - trimmed.len()];
                 out.push(format!("{indent}# {trimmed}{cr}"));
                 continue;
@@ -460,6 +470,8 @@ on boot
     start phoenix_recovery
     restart phoenix_recovery
     start phoenix_recovery_helper
+    start touchDaemon
+    start touchDaemon_helper
 
 service phoenix_recovery /system/bin/phoenix_recovery
     class default
@@ -470,13 +482,18 @@ service hwservicemanager /system/bin/hwservicemanager
 
 service hwservicemanager_extra /system/bin/hwservicemanager_extra
     class default
+
+service touchDaemon /system/bin/touchDaemon
+    class core
 ";
-        let expected = "\
+        let expected_with_touch = "\
 on boot
     # start phoenix_recovery
     # start phoenix_recovery
     # restart phoenix_recovery
     start phoenix_recovery_helper
+    # start touchDaemon
+    start touchDaemon_helper
 
 service phoenix_recovery /system/bin/phoenix_recovery
     disabled
@@ -488,7 +505,14 @@ service hwservicemanager /system/bin/hwservicemanager
 
 service hwservicemanager_extra /system/bin/hwservicemanager_extra
     class default
+
+service touchDaemon /system/bin/touchDaemon
+    disabled
+    class core
 ";
-        assert_eq!(patch_init_rc(input), expected);
+        assert_eq!(patch_init_rc(input, true), expected_with_touch);
+        let kept_touch = patch_init_rc(input, false);
+        assert!(kept_touch.contains("\n    start touchDaemon\n"));
+        assert!(kept_touch.contains("service touchDaemon /system/bin/touchDaemon\n    class core\n"));
     }
 }
